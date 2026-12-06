@@ -305,22 +305,24 @@ def decide_action(view: dict, can_act: bool, memory_temp: dict = None) -> dict |
     # Guardians now ATTACK back — only fight if we can win.
     guardians = [a for a in visible_agents
                  if a.get("isGuardian", False) and a.get("isAlive", True)]
+    w_range = get_weapon_range(equipped)
+    my_bonus = get_weapon_bonus(equipped)
+
+    def _guardian_ok(t):
+        # v1.5.2: guardians fight back — check if we can take them
+        my_dmg = calc_damage(atk, my_bonus, t.get("def", 5), region_weather)
+        g_dmg = calc_damage(t.get("atk", 10), _estimate_enemy_weapon_bonus(t),
+                            defense, region_weather)
+        # Fight if we deal more damage OR target is low HP (finish off)
+        return my_dmg >= g_dmg or t.get("hp", 100) <= my_dmg * 3, my_dmg, g_dmg
+
     if guardians and ep >= 2 and hp >= 35:
-        target = _select_weakest(guardians)
-        w_range = get_weapon_range(equipped)
-        if _is_in_range(target, region_id, w_range, connections):
-            # v1.5.2: guardians fight back — check if we can take them
-            my_dmg = calc_damage(atk, get_weapon_bonus(equipped),
-                                target.get("def", 5), region_weather)
-            guardian_dmg = calc_damage(target.get("atk", 10),
-                                       _estimate_enemy_weapon_bonus(target),
-                                       defense, region_weather)
-            # Fight if we deal more damage OR target is low HP (finish off)
-            if my_dmg >= guardian_dmg or target.get("hp", 100) <= my_dmg * 3:
-                return {"action": "attack",
-                        "data": {"targetId": target["id"], "targetType": "agent"},
-                        "reason": f"GUARDIAN FARM: HP={target.get('hp','?')} "
-                                  f"(120 sMoltz! dmg={my_dmg} vs {guardian_dmg})"}
+        action = _engage(guardians, "agent", _guardian_ok, region_id, w_range,
+                         connections, danger_ids, ep, move_ep_cost,
+                         lambda t, d, e: f"GUARDIAN FARM: HP={t.get('hp','?')} "
+                                         f"(120 sMoltz! dmg={d} vs {e})")
+        if action:
+            return action
 
     # ── Priority 6: Favorable agent combat ────────────────────────
     # Be more aggressive when fewer agents remain (late game)
@@ -329,31 +331,31 @@ def decide_action(view: dict, can_act: bool, memory_temp: dict = None) -> dict |
     enemies = [a for a in visible_agents
                if not a.get("isGuardian", False) and a.get("isAlive", True)
                and a.get("id") != self_data.get("id")]
+
+    def _enemy_ok(t):
+        my_dmg = calc_damage(atk, my_bonus, t.get("def", 5), region_weather)
+        e_dmg = calc_damage(t.get("atk", 10), _estimate_enemy_weapon_bonus(t),
+                            defense, region_weather)
+        # Fight only if we deal more damage or target is low HP
+        return my_dmg > e_dmg or t.get("hp", 100) <= my_dmg * 2, my_dmg, e_dmg
+
     if enemies and ep >= 2 and hp >= hp_threshold:
-        target = _select_weakest(enemies)
-        w_range = get_weapon_range(equipped)
-        if _is_in_range(target, region_id, w_range, connections):
-            my_dmg = calc_damage(atk, get_weapon_bonus(equipped),
-                                target.get("def", 5), region_weather)
-            enemy_dmg = calc_damage(target.get("atk", 10),
-                                     _estimate_enemy_weapon_bonus(target),
-                                     defense, region_weather)
-            # Fight only if we deal more damage or target is low HP
-            if my_dmg > enemy_dmg or target.get("hp", 100) <= my_dmg * 2:
-                return {"action": "attack",
-                        "data": {"targetId": target["id"], "targetType": "agent"},
-                        "reason": f"COMBAT: Target HP={target.get('hp', '?')}, "
-                                  f"dmg={my_dmg} vs enemy_dmg={enemy_dmg}"}
+        action = _engage(enemies, "agent", _enemy_ok, region_id, w_range,
+                         connections, danger_ids, ep, move_ep_cost,
+                         lambda t, d, e: f"COMBAT: Target HP={t.get('hp', '?')}, "
+                                         f"dmg={d} vs enemy_dmg={e}")
+        if action:
+            return action
 
     # ── Priority 7: Monster farming ───────────────────────────────
     monsters = [m for m in visible_monsters if m.get("hp", 0) > 0]
     if monsters and ep >= 2:
-        target = _select_weakest(monsters)
-        w_range = get_weapon_range(equipped)
-        if _is_in_range(target, region_id, w_range, connections):
-            return {"action": "attack",
-                    "data": {"targetId": target["id"], "targetType": "monster"},
-                    "reason": f"MONSTER FARM: {target.get('name', 'monster')} HP={target.get('hp', '?')}"}
+        action = _engage(monsters, "monster", lambda t: (True, 0, 0), region_id,
+                         w_range, connections, danger_ids, ep, move_ep_cost,
+                         lambda t, d, e: f"MONSTER FARM: {t.get('name', 'monster')} "
+                                         f"HP={t.get('hp', '?')}")
+        if action:
+            return action
 
     # ── Priority 7b: Moderate healing (HP < 70, safe area) ────────
     if hp < 70 and not enemies:
@@ -605,33 +607,107 @@ def _select_weakest(targets: list) -> dict:
     return min(targets, key=lambda t: t.get("hp", 999))
 
 
+def _engage(targets: list, target_type: str, is_favorable, my_region: str,
+            weapon_range: int, connections, danger_ids: set, ep: int,
+            move_ep_cost: int, reason_fn) -> dict | None:
+    """Attack the weakest favorable target that is KNOWN to be in range.
+    If none is in range, move toward the weakest favorable target whose
+    region is a safe neighbour. Returns an action dict or None.
+    is_favorable(t) -> (ok: bool, my_dmg: int, their_dmg: int)
+    """
+    scored = []
+    for t in targets:
+        ok, my_dmg, their_dmg = is_favorable(t)
+        if ok:
+            scored.append((t, my_dmg, their_dmg))
+    if not scored:
+        return None
+
+    in_range = [x for x in scored
+                if _is_in_range(x[0], my_region, weapon_range, connections)]
+    if in_range:
+        t, d, e = min(in_range, key=lambda x: x[0].get("hp", 999))
+        return {"action": "attack",
+                "data": {"targetId": t["id"], "targetType": target_type},
+                "reason": reason_fn(t, d, e)}
+
+    if ep < move_ep_cost:
+        return None
+    for t, d, e in sorted(scored, key=lambda x: x[0].get("hp", 999)):
+        dest = _chase_target(t, my_region, connections, danger_ids)
+        if dest:
+            return {"action": "move", "data": {"regionId": dest},
+                    "reason": f"CHASE: {reason_fn(t, d, e)} (out of range, moving closer)"}
+    return None
+
+
+def _get_target_region(target: dict) -> str:
+    """Return the region ID a target is known to be in, or "" if unknown."""
+    if not isinstance(target, dict):
+        return ""
+    # API field name is not documented for visibleAgents/visibleMonsters;
+    # accept the common shapes, regionId first.
+    for key in ("regionId", "currentRegionId"):
+        rid = target.get(key)
+        if isinstance(rid, str) and rid:
+            return rid
+    rid = _get_region_id(target.get("region"))
+    return rid or ""
+
+
+def _adjacent_ids(connections) -> set:
+    """Collect region IDs from connectedRegions entries (str IDs or dicts)."""
+    ids = set()
+    for conn in connections or []:
+        rid = _get_region_id(conn)
+        if rid:
+            ids.add(rid)
+    return ids
+
+
 def _is_in_range(target: dict, my_region: str, weapon_range: int,
                   connections=None) -> bool:
-    """Check if target is in weapon range.
+    """Check if target is KNOWN to be in weapon range.
     Per combat-items.md: melee = same region, ranged = 1-2 regions.
-    """
-    target_region = target.get("regionId", "")
 
-    # No regionId on target — assume same region (visible agents in same region)
-    if not target_region:
-        return True
+    A target whose region is unknown is treated as OUT of range: visible
+    agents/monsters can be in neighbouring regions, and attacking them with
+    a melee weapon wastes the turn ("Target is out of range").
+    """
+    target_region = _get_target_region(target)
+    if not target_region or not my_region:
+        return False
 
     if target_region == my_region:
         return True  # Same region — melee and ranged both work
 
-    if weapon_range >= 1 and connections:
-        # Check if target is in an adjacent region (range 1+)
-        adj_ids = set()
-        for conn in connections:
-            if isinstance(conn, str):
-                adj_ids.add(conn)
-            elif isinstance(conn, dict):
-                adj_ids.add(conn.get("id", ""))
-        if target_region in adj_ids:
-            return True
+    if weapon_range >= 1 and target_region in _adjacent_ids(connections):
+        return True  # Adjacent region — ranged weapons reach it
 
     # Target is out of weapon range
     return False
+
+
+def _chase_target(target: dict, my_region: str, connections,
+                  danger_ids: set) -> str | None:
+    """Return a safe adjacent region ID to move into to reach target, or None.
+    Only chases when the target's region is known, is a direct neighbour, and
+    is not a death zone or pending death zone.
+    """
+    target_region = _get_target_region(target)
+    if not target_region or target_region == my_region:
+        return None
+    if target_region in danger_ids:
+        return None
+    if _map_knowledge.get("revealed") and target_region in _map_knowledge.get("death_zones", set()):
+        return None
+    for conn in connections or []:
+        if _get_region_id(conn) != target_region:
+            continue
+        if isinstance(conn, dict) and conn.get("isDeathZone"):
+            return None
+        return target_region
+    return None
 
 
 def _select_facility(interactables: list, hp: int, ep: int) -> dict | None:
