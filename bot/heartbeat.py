@@ -14,7 +14,7 @@ from bot.setup.identity import ensure_identity
 from bot.game.room_selector import select_room
 from bot.game.free_join import join_free_game
 from bot.game.paid_join import join_paid_game
-from bot.game.websocket_engine import WebSocketEngine
+from bot.game.websocket_engine import WebSocketEngine, SUPERSEDED
 from bot.game.settlement import settle_game
 from bot.memory.agent_memory import AgentMemory
 from bot.credentials import load_credentials, get_api_key
@@ -26,6 +26,9 @@ from bot.utils.logger import get_logger
 
 log = get_logger(__name__)
 
+# Wait times (seconds) after our game socket is taken over by another client.
+SUPERSEDED_BACKOFF = (30, 60, 120, 300)
+
 
 class Heartbeat:
     """Main heartbeat loop — runs forever, manages the full agent lifecycle."""
@@ -36,6 +39,14 @@ class Heartbeat:
         self.running = True
         self._agent_key = "agent-1"  # Consistent dashboard key
         self._agent_name = "Agent"
+        self._engine: WebSocketEngine | None = None
+        self._superseded_count = 0  # consecutive 4008 take-overs
+
+    async def stop(self):
+        """Stop the loop and close the game socket cleanly (used on SIGTERM)."""
+        self.running = False
+        if self._engine is not None:
+            await self._engine.stop()
 
     async def run(self):
         """Entry point — runs the heartbeat loop indefinitely."""
@@ -249,7 +260,32 @@ class Heartbeat:
         engine = WebSocketEngine(game_id, agent_id)
         engine.dashboard_key = self._agent_key
         engine.dashboard_name = self._agent_name
-        game_result = await engine.run()
+        self._engine = engine
+        try:
+            game_result = await engine.run()
+        finally:
+            self._engine = None
+
+        if not self.running:
+            return
+
+        # Another client took over this API key's session (close code 4008).
+        # Back off instead of reconnecting straight away, so two instances
+        # don't keep kicking each other off.
+        if game_result.get("status") == SUPERSEDED:
+            self._superseded_count += 1
+            wait = SUPERSEDED_BACKOFF[min(self._superseded_count, len(SUPERSEDED_BACKOFF)) - 1]
+            log.warning(
+                "Game session taken over by another client (%d in a row). "
+                "Is another bot running with this API key? Waiting %ds before checking again.",
+                self._superseded_count, wait,
+            )
+            dashboard_state.add_log(
+                f"Session taken over by another client — waiting {wait}s", "warning", self._agent_key
+            )
+            await asyncio.sleep(wait)
+            return
+        self._superseded_count = 0
 
         # Settle
         await settle_game(game_result, entry_type, self.memory)

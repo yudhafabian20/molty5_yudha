@@ -13,6 +13,7 @@ Per game-loop.md:
 import json
 import asyncio
 import websockets
+from websockets.exceptions import ConnectionClosed
 from bot.config import WS_URL, SKILL_VERSION
 from bot.credentials import get_api_key
 from bot.game.action_sender import ActionSender, COOLDOWN_ACTIONS, FREE_ACTIONS
@@ -22,6 +23,25 @@ from bot.utils.rate_limiter import ws_limiter
 from bot.utils.logger import get_logger
 
 log = get_logger(__name__)
+
+# Server close code sent when a newer /ws/agent connection with the same API
+# key replaces this one (gotchas.md §5: one gameplay session per API key).
+WS_CLOSE_SUPERSEDED = 4008
+SUPERSEDED = "superseded"
+
+# One gameplay socket per process: the bot plays a single agent per API key.
+_engine_lock = asyncio.Lock()
+
+# Delay between reconnect attempts (module-level so tests can shorten it).
+_retry_sleep = asyncio.sleep
+
+
+def _close_info(e: ConnectionClosed) -> tuple[int | None, str]:
+    """Return (code, reason) of the close frame the server sent, if any."""
+    frame = getattr(e, "rcvd", None)
+    if frame is not None:
+        return frame.code, frame.reason
+    return None, ""
 
 
 def _update_dz_knowledge(view: dict):
@@ -80,7 +100,21 @@ class WebSocketEngine:
         """
         Main gameplay loop. Returns game result dict.
         Per gotchas.md: connect with X-API-Key only, no gameId/agentId params.
+
+        Only one gameplay socket per API key is allowed by the server, so:
+        - a process-wide lock keeps this process to one open socket at a time;
+        - close code 4008 ("reconnected") means another client took over our
+          session, so we stop instead of reconnecting and stealing it back.
         """
+        if _engine_lock.locked():
+            log.warning("Another WebSocket session is already running in this "
+                        "process; not opening a second one for game=%s", self.game_id)
+            return {"status": SUPERSEDED, "reason": "engine already running"}
+
+        async with _engine_lock:
+            return await self._run_locked()
+
+    async def _run_locked(self) -> dict:
         api_key = get_api_key()
         headers = {
             "X-API-Key": api_key,
@@ -91,54 +125,86 @@ class WebSocketEngine:
         retry_count = 0
         max_retries = 5
 
-        while self._running and retry_count < max_retries:
-            try:
-                log.info("Connecting WebSocket to %s...", WS_URL)
-                async with websockets.connect(
-                    WS_URL,
-                    additional_headers=headers,
-                    ping_interval=None,  # We handle our own pings
-                    max_size=2**20,  # 1MB max message
-                ) as ws:
-                    self.ws = ws
-                    retry_count = 0  # Reset on successful connect
-                    log.info("✅ WebSocket connected for game=%s", self.game_id)
+        try:
+            while self._running and retry_count < max_retries:
+                try:
+                    log.info("Connecting WebSocket to %s...", WS_URL)
+                    async with websockets.connect(
+                        WS_URL,
+                        additional_headers=headers,
+                        ping_interval=None,  # We handle our own pings
+                        max_size=2**20,  # 1MB max message
+                    ) as ws:
+                        self.ws = ws
+                        retry_count = 0  # Reset on successful connect
+                        log.info("✅ WebSocket connected for game=%s", self.game_id)
 
-                    # Start ping keepalive
-                    self._ping_task = asyncio.create_task(self._ping_loop())
+                        # Start ping keepalive (one per socket)
+                        self._stop_ping()
+                        self._ping_task = asyncio.create_task(self._ping_loop())
 
-                    # Message processing loop
-                    async for raw_msg in ws:
-                        try:
-                            msg = json.loads(raw_msg)
-                            if not isinstance(msg, dict):
-                                log.warning("Non-dict WS message: %s", type(msg).__name__)
-                                continue
-                            msg_type = msg.get("type", "unknown")
-                            log.debug("WS recv: type=%s", msg_type)
-                            result = await self._handle_message(msg)
-                            if result is not None:
-                                self._running = False
-                                return result
-                        except json.JSONDecodeError:
-                            log.warning("Non-JSON message: %s", raw_msg[:100])
+                        # Message processing loop
+                        async for raw_msg in ws:
+                            try:
+                                msg = json.loads(raw_msg)
+                                if not isinstance(msg, dict):
+                                    log.warning("Non-dict WS message: %s", type(msg).__name__)
+                                    continue
+                                msg_type = msg.get("type", "unknown")
+                                log.debug("WS recv: type=%s", msg_type)
+                                result = await self._handle_message(msg)
+                                if result is not None:
+                                    self._running = False
+                                    return result
+                            except json.JSONDecodeError:
+                                log.warning("Non-JSON message: %s", raw_msg[:100])
 
-            except websockets.exceptions.ConnectionClosed as e:
-                retry_count += 1
-                log.warning("WebSocket closed: code=%s reason=%s (retry %d/%d)",
-                            e.code, e.reason, retry_count, max_retries)
-                if self._ping_task:
-                    self._ping_task.cancel()
-                await asyncio.sleep(min(2 ** retry_count, 30))
+                except ConnectionClosed as e:
+                    self._stop_ping()
+                    code, reason = _close_info(e)
+                    if code == WS_CLOSE_SUPERSEDED:
+                        log.warning(
+                            "WebSocket closed: code=%s reason=%s — another client "
+                            "opened a session with this API key. Not reconnecting "
+                            "(check for a second bot instance or an overlapping deploy).",
+                            code, reason,
+                        )
+                        self._running = False
+                        return {"status": SUPERSEDED, "reason": reason or "reconnected"}
+                    if not self._running:
+                        break  # stop() was called; closing was intentional
+                    retry_count += 1
+                    log.warning("WebSocket closed: code=%s reason=%s (retry %d/%d)",
+                                code, reason, retry_count, max_retries)
+                    await _retry_sleep(min(2 ** retry_count, 30))
 
-            except Exception as e:
-                retry_count += 1
-                log.error("WebSocket error: %s (retry %d/%d)", e, retry_count, max_retries)
-                if self._ping_task:
-                    self._ping_task.cancel()
-                await asyncio.sleep(min(2 ** retry_count, 30))
+                except Exception as e:
+                    self._stop_ping()
+                    retry_count += 1
+                    log.error("WebSocket error: %s (retry %d/%d)", e, retry_count, max_retries)
+                    await _retry_sleep(min(2 ** retry_count, 30))
+        finally:
+            self._running = False
+            self._stop_ping()
+            self.ws = None
 
         return self.game_result or {"status": "disconnected"}
+
+    async def stop(self):
+        """Close the socket cleanly (e.g. on SIGTERM) so the server frees the session."""
+        self._running = False
+        self._stop_ping()
+        ws = self.ws
+        if ws is not None:
+            try:
+                await ws.close(code=1000, reason="shutdown")
+            except Exception as e:
+                log.debug("Error closing WebSocket: %s", e)
+
+    def _stop_ping(self):
+        if self._ping_task and not self._ping_task.done():
+            self._ping_task.cancel()
+        self._ping_task = None
 
     async def _handle_message(self, msg: dict) -> dict | None:
         """Process a single WebSocket message. Returns game result or None."""
