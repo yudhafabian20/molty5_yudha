@@ -36,6 +36,8 @@ When running on Railway, click the provided domain link.
 | `ADVANCED_MODE` | `true` | Auto-manage Owner EOA & whitelist |
 | `LOG_LEVEL` | `INFO` | `DEBUG` / `INFO` / `WARNING` |
 | `WEB_PORT` | `8080` | Port for the web dashboard |
+| `DASHBOARD_PASSWORD` | _(empty)_ | Password for the dashboard (HTTP Basic Auth). Strongly recommended when the dashboard has a public Railway domain. Empty = no login |
+| `DASHBOARD_USER` | `admin` | Username for the dashboard login |
 
 ## 🐳 Docker
 

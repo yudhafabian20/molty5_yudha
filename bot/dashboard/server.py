@@ -4,6 +4,8 @@ Uses aiohttp for lightweight async HTTP + WebSocket.
 """
 import os
 import json
+import hmac
+import base64
 import asyncio
 from aiohttp import web
 from bot.dashboard.state import dashboard_state
@@ -13,6 +15,43 @@ log = get_logger(__name__)
 
 DASHBOARD_DIR = os.path.dirname(os.path.abspath(__file__))
 STATIC_DIR = os.path.join(DASHBOARD_DIR, "static")
+
+# Optional HTTP Basic Auth. Set DASHBOARD_PASSWORD to turn it on.
+# DASHBOARD_USER defaults to "admin". If no password is set, the dashboard stays open.
+DASHBOARD_USER = os.getenv("DASHBOARD_USER", "admin")
+DASHBOARD_PASSWORD = os.getenv("DASHBOARD_PASSWORD", "")
+
+
+def _check_basic_auth(header: str, user: str, password: str) -> bool:
+    """Return True if the Authorization header carries the expected credentials."""
+    if not header or not header.startswith("Basic "):
+        return False
+    try:
+        decoded = base64.b64decode(header[6:].strip()).decode("utf-8")
+    except Exception:
+        return False
+    given_user, sep, given_pass = decoded.partition(":")
+    if not sep:
+        return False
+    # Compare both parts in constant time; evaluate both to avoid short-circuit timing
+    user_ok = hmac.compare_digest(given_user.encode(), user.encode())
+    pass_ok = hmac.compare_digest(given_pass.encode(), password.encode())
+    return user_ok and pass_ok
+
+
+def make_auth_middleware(user: str, password: str):
+    """Build a middleware that requires HTTP Basic Auth on every route."""
+    @web.middleware
+    async def auth_middleware(request, handler):
+        if _check_basic_auth(request.headers.get("Authorization", ""), user, password):
+            return await handler(request)
+        return web.Response(
+            status=401,
+            text="Authentication required",
+            headers={"WWW-Authenticate": 'Basic realm="Molty Dashboard", charset="UTF-8"'},
+        )
+    return auth_middleware
+
 
 # Connected WebSocket clients for real-time push
 _ws_clients: set = set()
@@ -136,9 +175,17 @@ async def api_import(request):
         return web.json_response({"error": str(e)}, status=400)
 
 
-def create_app() -> web.Application:
+def create_app(user: str = None, password: str = None) -> web.Application:
     """Create the aiohttp web application."""
-    app = web.Application()
+    user = DASHBOARD_USER if user is None else user
+    password = DASHBOARD_PASSWORD if password is None else password
+    middlewares = []
+    if password:
+        middlewares.append(make_auth_middleware(user, password))
+        log.info("Dashboard password protection enabled (user: %s)", user)
+    else:
+        log.warning("DASHBOARD_PASSWORD is not set: dashboard is open to anyone with the URL")
+    app = web.Application(middlewares=middlewares)
 
     # Routes
     app.router.add_get("/", index_handler)
